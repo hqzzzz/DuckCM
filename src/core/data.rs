@@ -367,6 +367,9 @@ pub struct VentInput {
     pub windows_actual: f64,
     /// 备用风机数（原 FanQuantity 的 yu 参数）
     pub fans_spare: f64,
+    /// 山墙风机排数（每排备用一台用；recalc 按布置口径刷新）
+    #[serde(default)]
+    pub gable_rows: f64,
     /// 实际应用：湿帘装机面积 [m²]（默认跟随计算值，可改）
     #[serde(default = "default_pad_area")]
     pub pad_area_actual: f64,
@@ -429,6 +432,7 @@ impl Default for VentInput {
             fans_actual: 20.0,
             windows_actual: 94.0,
             fans_spare: 2.0,
+            gable_rows: 0.0,
             pad_area_actual: default_pad_area(),
             actual_follow: true,
             pad_side_height: default_pad_height(),
@@ -509,6 +513,8 @@ pub struct VentResult {
     pub windows_total_count: f64,
     /// 计算风机数 [台]
     pub fans_required: f64,
+    /// 工作点基础台数 ⌈L_v/q_op⌉（不含备用/排数；"计算风机数"显示用）
+    pub fans_base: f64,
     /// 房屋冷负荷 [kW]
     pub house_cool_load_kw: f64,
     /// 生物冷负荷 [kW]

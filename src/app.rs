@@ -117,6 +117,8 @@ pub struct DuckApp {
     window_max_per_side: f64,
     /// 每侧长墙最小应布小窗数（净间距 ≤2.0 m 模数）
     window_min_per_side: f64,
+    /// CO₂ 浓度测算探针：用户输入风量 [m³/h]（界面 what-if，不入库）
+    co2_probe_flow: f64,
 }
 
 impl DuckApp {
@@ -164,6 +166,7 @@ impl DuckApp {
             window_spacing: 0.0,
             window_max_per_side: 0.0,
             window_min_per_side: 0.0,
+            co2_probe_flow: 0.0,
         };
         // 启动恢复：默认工程文件存在则直接载入（数据保持）
         app.restore_from_disk();
@@ -486,6 +489,7 @@ impl DuckApp {
         // 山墙风机可装容量（Δt 自适应约束：装不下时内核自 0.4 上浮 Δt 至 0.5）
         self.state.vent.max_installable_fans =
             duckcm_core::vent::gable_fan_capacity(&self.state.house);
+        self.state.vent.gable_rows = duckcm_core::vent::gable_rows(&self.state.house);
         // 全链迭代收敛（≤5 轮）：养殖派生 → 几何/热/冷/湿帘/通风 → 机组台数
         // → 实际装机跟随 → 装机数反馈洞口/渗透 → 再算……直到稳定。
         // 房屋、养殖、气候、末端任何输入变更都会走完整链重算。
@@ -537,11 +541,22 @@ impl DuckApp {
             ) {
                 self.state.vent.window_speed = v0.max(2.2);
             }
-            // 养殖派生量：最低维持风量 = 呼吸量 × 体重 × 只数（原 YangZCon 自动联动）
+            // 养殖派生量：呼吸量随成型体重自动重算（co2_exchange_5000ppm(W,18,1.0)，
+            // W=2.8 时恰为原值 0.41）；最低维持风量 = 呼吸量×体重×只数
             {
+                if let Ok(rx) = duckcm_core::bio::co2_exchange_5000ppm(
+                    self.state.breed.breed_weight,
+                    18.0,
+                    1.0,
+                ) {
+                    self.state.breed.co2_respiration_vol = rx;
+                }
                 let b = &self.state.breed;
                 let num = b.co2_respiration_vol * b.breed_weight * b.breed_vol;
-                self.state.breed.minimum_ventilation = num;
+                // 最低维持风量 = 对应浓度 3000 ppm 的稀释风量（用户规则 2026-12-18）
+                self.state.breed.minimum_ventilation =
+                    duckcm_core::bio::co2_ventilation_for_ppm(3000.0, num, 5000.0)
+                        .unwrap_or(num);
                 // 字段语义为 2000PPM 呼吸交换量（5000→2000 ppm 稀释系数 1.875）
                 self.state.breed.co2_2000ppm_vol =
                     duckcm_core::bio::co2_ventilation_for_ppm(2000.0, num, 5000.0).unwrap_or(0.0);
@@ -567,9 +582,8 @@ impl DuckApp {
                 // 实际应用 = 计算值 ×1.1 取整；
                 // 湿帘按额定抽吸能力算出后，按单块 600 宽模块向上取整
                 let w = self.outcome.vent.windows_total_count.ceil();
-                // 实配 = 计算值（工作点反校口径 vent.fans_required）含
-                // 10% 冗余向下取整，与「计算风机数」显示同源
-                let f = (self.outcome.vent.fans_required * 1.1).floor().max(1.0);
+                // 实配 = 计算值（基础+排数+备用，不×1.1；用户规则 2026-12-18）
+                let f = self.outcome.vent.fans_required.max(1.0);
                 let side_h = self.state.vent.pad_side_height.max(0.3);
                 let module_area = 0.6 * side_h; // 单块湿帘面积（600 宽 × 侧墙高）
                 let p = {
@@ -1536,7 +1550,10 @@ impl DuckApp {
                 b.breed_vol,
             )
         };
-        let num = hx * tz * zs; // 最低维持风量 [m³/h]
+        let num = hx * tz * zs; // 呼吸量×体重×只数 [m³/h]
+        // 最低维持风量 = 对应浓度 3000 ppm 的稀释风量（用户规则 2026-12-18）
+        let min_vent =
+            duckcm_core::bio::co2_ventilation_for_ppm(3000.0, num, 5000.0).unwrap_or(num);
         let need_water = duckcm_core::bio::breed_need_water(zs, tz, cpc).unwrap_or(0.0);
         let atp_kw = duckcm_core::bio::co2_respiration_heat(num, 0.6).unwrap_or(0.0);
         let unit_vent =
@@ -1552,10 +1569,11 @@ impl DuckApp {
         // 写回状态（供通风计算与工程保存使用；1000PPM 风量仅作参考显示）
         {
             let b = &mut self.state.breed;
-            b.minimum_ventilation = num;
+            b.minimum_ventilation = min_vent;
             b.breed_need_water = need_water;
         }
 
+        let mut probe_flow = self.co2_probe_flow;
         Self::card(ui, "通风与饮水", |ui| {
             // 统一三列网格：标签右对齐 | 数值右对齐 | 单位
             let lw = 132.0_f32;
@@ -1587,7 +1605,7 @@ impl DuckApp {
             prow(
                 ui,
                 "最低维持风量",
-                format!("{num:.2}"),
+                format!("{min_vent:.2}"),
                 "m³/h",
                 theme::ACCENT,
             );
@@ -1636,7 +1654,29 @@ impl DuckApp {
                 "m³/h",
                 theme::ERR,
             );
+            // 浓度测算探针：输入风量 → 反解 CO₂ 浓度（正解 co2_ventilation_for_ppm 的逆）
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(text::label("输入风量"));
+                ui.add(
+                    egui::DragValue::new(&mut probe_flow)
+                        .range(0.0..=1.0e7)
+                        .speed(200.0),
+                );
+                ui.label(text::unit("m³/h"));
+                ui.add_space(8.0);
+                ui.label(text::label("→ 浓度"));
+                let ppm = duckcm_core::bio::co2_ppm_from_flow(probe_flow, num, 5000.0);
+                ui.label(if ppm.is_infinite() {
+                    "∞ ppm".to_string()
+                } else if ppm.is_finite() {
+                    format!("{ppm:.0} ppm")
+                } else {
+                    "—".to_string()
+                });
+            });
         });
+        self.co2_probe_flow = probe_flow;
         changed
     }
 
@@ -2888,10 +2928,20 @@ impl DuckApp {
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 // 几何成对排布：舍长·舍宽·檐口 → 屋顶·吊顶·围护 → 传热系数与吊顶
-                changed |= grid_field(ui, "舍长", "m", &mut h.length, 0.0..=500.0, 0.5);
-                changed |= grid_field(ui, "舍宽", "m", &mut h.width, 0.0..=100.0, 0.5);
-                changed |= grid_field(ui, "檐口高度", "m", &mut h.eave_height, 0.0..=30.0, 0.1);
+                let len_changed = grid_field(ui, "舍长", "m", &mut h.length, 0.0..=500.0, 0.5);
+                let width_changed = grid_field(ui, "舍宽", "m", &mut h.width, 0.0..=100.0, 0.5);
+                let eave_changed =
+                    grid_field(ui, "檐口高度", "m", &mut h.eave_height, 0.0..=30.0, 0.1);
+                changed |= len_changed || width_changed || eave_changed;
                 ui.end_row();
+                // 联动（用户规则 2026-12-18）：檐口/舍宽 变更 → 屋脊=檐口+宽/12（坡度1/6）、吊顶=屋脊−0.35
+                if eave_changed || width_changed {
+                    let (roof, ceil) =
+                        duckcm_core::house::roof_ceiling_from_eave(h.eave_height, h.width);
+                    h.roof_height = roof;
+                    h.ceiling_height = ceil;
+                    changed = true;
+                }
                 changed |= grid_field(ui, "屋顶高度", "m", &mut h.roof_height, 0.0..=30.0, 0.1);
                 changed |= grid_field(ui, "吊顶高度", "m", &mut h.ceiling_height, 0.0..=30.0, 0.1);
                 changed |= grid_field(
@@ -3403,7 +3453,7 @@ impl DuckApp {
             }
             // 计算风机数：统一 vent 域最终口径（曲线机型=工作点风量；
             // 非曲线机型=额定×固定效率折算，均含备用）
-            let n_show = vt.fans_required;
+            let n_show = vt.fans_base;
             dash_row(ui, "计算风机数", theme::OK, Dash::Out(n_show), "台", 0.0);
         }
         dash_row(ui, "体感温度", theme::OK, Dash::Out(r.apparent_temperature), "°C", 0.0);
@@ -3567,8 +3617,8 @@ impl DuckApp {
                     "风机数量",
                     theme::ERR,
                     Dash::In(&mut v.fans_actual),
-                    // 推荐含 10% 冗余：⌊计算值 × 1.1⌋（工作点反校口径）
-                    (r2.fans_required * 1.1).floor(),
+                    // 推荐 = 基础+排数+备用（不×1.1；用户规则 2026-12-18）
+                    r2.fans_required,
                     "台",
                     1.0,
                 );
@@ -3589,7 +3639,7 @@ impl DuckApp {
                 let pad_module = 0.6 * v.pad_side_height.max(0.3);
                 // 湿帘推荐（灰）与跟随公式同源：推荐实配 ⌊计算×1.1⌋ 台、
                 // 运行台数 ×0.9 抽吸平衡（额定 −20 Pa 口径），模块上取整
-                let rec_actual = (r2.fans_required * 1.1).floor();
+                let rec_actual = r2.fans_required;
                 let pad_need = (rec_actual * 0.9).ceil() * v.fan_unit_air_volume / 3600.0 / 1.6;
                 let pad_calc = (pad_need / pad_module).ceil() * pad_module;
                 let d = dash_row_calc(

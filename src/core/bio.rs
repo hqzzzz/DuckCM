@@ -244,6 +244,59 @@ pub fn co2_flow_for_ppm(
     Ok((emission_flow * factor * 100.0).round() / 100.0)
 }
 
+/// 稳态稀释**反解**：给定通风量 L [m³/h]，反算对应 CO₂ 浓度 [ppm]。
+///
+/// 正解（[`co2_ventilation_for_ppm`]，mg 线性于 ppm）：
+/// `L = V·(start − C)/(C − 400)`；反解得
+/// `C = (V·start + 400·L)/(L + V)`。
+///
+/// * `emission_ref` —— 正解中的参考体积 V（面板取**房间容积**；浓度与空间总体积相关，用户规则 2026-12-18）；
+/// * `start_ppm` —— 起始浓度（面板取 5000）。
+///
+/// L≤0 或 V≤0 返回 NaN（无意义）；C 天然落在 (400, start) 内，无需钳制。
+pub fn co2_ppm_from_flow(flow: f64, emission_ref: f64, start_ppm: f64) -> f64 {
+    if !flow.is_finite() || !emission_ref.is_finite() || flow < 0.0 || emission_ref <= 0.0 {
+        return f64::NAN;
+    }
+    (emission_ref * start_ppm + 400.0 * flow) / (flow + emission_ref)
+}
+
+/// 弥散浓度探针常数（用户规则 2026-12-18 定稿，形 `C = 本底 + k·V_r/L`，1/L 双曲线）：
+/// * 本底 500 ppm = 新风/室外 CO₂ 本底（物理区间 400~500 取上）；
+/// * e = 0（L→0 发散→∞，分母不留常数项 e·V_r）；
+/// * k = 8 559（校准 C(29 028)=3 500；本底 500 保持）。
+pub const CO2_BASE_PPM: f64 = 500.0;
+/// e [1/h]：=0 表示纯 1/L（L→0 发散）
+pub const CO2_E_INV: f64 = 0.0;
+/// k：混合弥散系数（校准 C(29028)=3500）
+pub const CO2_C_COEF: f64 = 8_559.0;
+
+/// 弥散性更新空气的浓度探针：`C = 本底 + c·V_r/(L + e·V_r)`，e=0 即 `本底 + c·V_r/L` [ppm]。
+///
+/// L→0 → ∞（无通风浓度无界，用户规则）；L→∞ → 本底；随 L 单调降。
+/// V_r=房间容积 [m³]（尺寸挂钩），L=输入风量 [m³/h]。
+pub fn co2_ppm_diffusive(flow: f64, room_volume: f64) -> f64 {
+    if !flow.is_finite() || !room_volume.is_finite() || flow < 0.0 || room_volume <= 0.0 {
+        return f64::NAN;
+    }
+    CO2_BASE_PPM + CO2_C_COEF * room_volume / (flow + CO2_E_INV * room_volume)
+}
+
+/// 修正函数常数 k（用户规则 2026-12-18 定稿）：校准使 C(10 000) ≈ 8 741（锚点）。
+pub const CO2_K_JOIN: f64 = 12_915.0;
+
+/// 修正浓度函数：低风量弥散发散 + 高风量(底部)贴 num-based 蓝线。
+///
+/// `C = 本底 + num·4600·(L+k)/(L·(L+num))` = 蓝线变化项 ×(1+k/L) + 本底。
+/// 额外项 `k·num·4600/(L·(L+num))` 在 L→0 按 ~1/L 发散（红可信段）、
+/// 高风量按 1/L² 快速消亡（底部≈蓝线，蓝可信段）；k 校准锚点 C(10 000)≈9 000。
+pub fn co2_ppm_revised(flow: f64, num: f64) -> f64 {
+    if !flow.is_finite() || !num.is_finite() || flow < 0.0 || num <= 0.0 {
+        return f64::NAN;
+    }
+    CO2_BASE_PPM + num * 4600.0 * (flow + CO2_K_JOIN) / (flow * (flow + num))
+}
+
 /// MEL 计算法（C# `K2XH`）
 ///
 /// `体重 · 3.5 · 1.2 · 只数 / 0.21 / 0.04 · 60 / 1e6`
@@ -328,6 +381,51 @@ mod tests {
             co2_ventilation_for_ppm(5000.0, 1000.0, 3000.0),
             Err(BioError::InvalidPpmRange)
         );
+    }
+
+    /// 稀释式（无 K）：L=0→5000、单调降、49940只呼吸量0.51 锚点 29028→≈3200、负风量 NaN
+    #[test]
+    fn co2_ppm_from_flow_shape() {
+        let v = 35_832.0;
+        let c0 = co2_ppm_from_flow(0.0, v, 5000.0);
+        assert!((c0 - 5000.0).abs() < 1.0, "c0={c0}");
+        let a = co2_ppm_from_flow(29_028.0, v, 5000.0);
+        assert!(a > 2800.0 && a < 3100.0, "a={a}");
+        let b = co2_ppm_from_flow(121_078.0, v, 5000.0);
+        assert!(b < a, "monotonic a={a} b={b}");
+        assert!(co2_ppm_from_flow(-1.0, v, 5000.0).is_nan());
+    }
+
+    /// 弥散探针（e=0 纯 1/L）：L=0 发散（∞）、高风量→本底、随风量单调降、零容积 NaN
+    #[test]
+    fn co2_ppm_diffusive_shape() {
+        let vr = 10_174.5;
+        let c0 = co2_ppm_diffusive(0.0, vr);
+        assert!(c0.is_infinite() || c0 > 1e6, "c0={c0}"); // L=0 → ∞
+        let c_inf = co2_ppm_diffusive(1.0e9, vr);
+        assert!((c_inf - CO2_BASE_PPM).abs() < 1.0, "c_inf={c_inf}");
+        let a = co2_ppm_diffusive(10_000.0, vr);
+        let expect = CO2_BASE_PPM + CO2_C_COEF * vr / 10_000.0;
+        assert!((a - expect).abs() < 1.0, "a={a} expect={expect}");
+        let b = co2_ppm_diffusive(100_000.0, vr);
+        assert!(a > b && b > CO2_BASE_PPM, "a={a} b={b}");
+        assert!(co2_ppm_diffusive(0.0, 0.0).is_nan());
+    }
+
+    /// 修正函数：L→0 发散、高风量→本底、底部有限、零 num NaN（期望由常量推导）
+    #[test]
+    fn co2_ppm_revised_shape() {
+        let num = 35_831.95;
+        assert!(co2_ppm_revised(0.0, num).is_infinite());
+        let a = co2_ppm_revised(10_000.0, num);
+        let expect = CO2_BASE_PPM
+            + num * 4600.0 * (10_000.0 + CO2_K_JOIN) / (10_000.0 * (10_000.0 + num));
+        assert!((a - expect).abs() < 1.0, "a={a}");
+        let bot = co2_ppm_revised(238_880.0, num);
+        assert!(bot > CO2_BASE_PPM && bot < CO2_BASE_PPM + 800.0, "bot={bot}");
+        let inf = co2_ppm_revised(1.0e9, num);
+        assert!((inf - CO2_BASE_PPM).abs() < 5.0, "inf={inf}");
+        assert!(co2_ppm_revised(100.0, 0.0).is_nan());
     }
 
     #[test]

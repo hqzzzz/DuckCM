@@ -155,6 +155,18 @@ pub fn geometry(house: &HouseInput) -> Result<HouseResult, HouseError> {
     })
 }
 
+/// 檐口联动几何：由檐口高与舍宽自动给屋脊高与吊顶高。
+///
+/// 规则（用户定 2026-12-18）：
+/// * 屋脊 = 檐口 + 舍宽/12（坡度 1/6），向上取 0.1 m（同 DECISIONS 3.5 autoRoof）；
+/// * 吊顶 = 屋脊 − 0.35 m（沿用 recalc「吊顶低于屋顶 ≥350 mm」净空作目标值）。
+///
+/// 坡度上限仍受 recalc 钳制（屋脊 ≤ 檐口 + 宽/6，即 ≤1/3）；1/6 坡度天然满足。
+pub fn roof_ceiling_from_eave(eave_height: f64, width: f64) -> (f64, f64) {
+    let roof = ((eave_height + width / 12.0) * 10.0).ceil() / 10.0;
+    (roof, roof - 0.35)
+}
+
 /// 含风机/小窗开口的完整墙面系数 [W/K]
 ///
 /// C# `HousingData.GetQMWK`：
@@ -297,6 +309,21 @@ mod tests {
         let rise = h.roof_height - h.eave_height;
         let slope = (rise * rise + h.width * h.width / 4.0).sqrt();
         assert!((r.area_roof_no_ceiling - 2.0 * h.length * slope).abs() < 1e-9);
+    }
+
+    /// 檐口联动：屋脊=檐口+宽/12（向上取0.1）、吊顶=屋脊−0.35
+    #[test]
+    fn roof_ceiling_from_eave_links() {
+        // 檐口 5.2、宽 18 → 屋脊 = 5.2+1.5 = 6.7；吊顶 = 6.35
+        let (roof, ceil) = roof_ceiling_from_eave(5.2, 18.0);
+        assert!((roof - 6.7).abs() < 1e-9, "roof={roof}");
+        assert!((ceil - 6.35).abs() < 1e-9, "ceil={ceil}");
+        // 向上取 0.1：檐口 5.21、宽 12 → 5.21+1.0=6.21 → 6.3
+        let (roof2, _) = roof_ceiling_from_eave(5.21, 12.0);
+        assert!((roof2 - 6.3).abs() < 1e-9, "roof2={roof2}");
+        // 坡度 1/6 不超 recalc 上限 1/3（宽/6）
+        let (roof3, _) = roof_ceiling_from_eave(4.0, 20.0);
+        assert!(roof3 <= 4.0 + 20.0 / 6.0 + 1e-9, "roof3={roof3}");
     }
 
     #[test]

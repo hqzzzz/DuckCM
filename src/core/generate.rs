@@ -2509,23 +2509,19 @@ t_i = max(18, {:.2}+0.4) = {:.2} ℃，Δt = {:.2} K；Δp = {:.0} Pa",
     );
     add(
         "",
-        "计算通风量 L_v = 1.55·Q_base·1000 / (ρ·cₚ·(t_i−t_sup))（显热平衡+安全系数；Δt 基准 0.4 K）"
+        "计算通风量 L_v = 3600·Q_base / (ρ·cₚ·Δt)（SI 显热平衡；Δt = t_i − t_sup，t_sup = t_o − η·池水深降）"
             .to_string(),
         format!(
-            "分子 1.55×{:.2}×1000 = {:.0}；分母 1.2×1.006×{:.2} = {:.4}；L_v = {:.0} ÷ {:.4} = {:.0} m³/h{}",
+            "分子 3600×{:.2} = {:.0}；分母 1.2×1.006×{:.2} = {:.4}；L_v = {:.0} ÷ {:.4} = {:.0} m³/h（Δt = {:.2} K）",
             v.total_cool_load_kw,
-            1.55 * v.total_cool_load_kw * 1000.0,
-            (c.pad_target - c.supply_temperature).max(0.3),
-            1.2 * 1.006 * (c.pad_target - c.supply_temperature).max(0.3),
-            1.55 * v.total_cool_load_kw * 1000.0,
-            1.2 * 1.006 * (c.pad_target - c.supply_temperature).max(0.3),
+            3600.0 * v.total_cool_load_kw,
+            c.dt_used,
+            1.2 * 1.006 * c.dt_used,
+            3600.0 * v.total_cool_load_kw,
+            1.2 * 1.006 * c.dt_used,
             c.air_volume,
-            if c.dt_used > 0.41 {
-                format!("（Δt = {:.2} K）", c.dt_used)
-            } else {
-                String::new()
-            }
-        ),
+            c.dt_used
+        )
     );
     add(
         "",
@@ -2697,7 +2693,7 @@ t_i = max(18, {:.2}+0.4) = {:.2} ℃，Δt = {:.2} K；Δp = {:.0} Pa",
     );
     add(
         "",
-        "舍内目标温度 t_i = max(18, t_sup+0.4) ℃（物理下限＝送风+0.4 K，贴送风换低温）".to_string(),
+        "舍内目标温度 t_i = max(18, t_sup+Δt) ℃（物理下限＝送风+Δt；Δt 由池水湿帘模型定）".to_string(),
         {
             let t_wb = crate::psychro::calc_from_rel_hum(
                 cl.outdoor_temp,

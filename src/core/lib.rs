@@ -414,7 +414,7 @@ of {:.1} °C requires {:.0} kW of emission (= ({:.1}−({:.1})) × Σ(A·K) {:.0
     let fan_full = format!("{} {}", vent_in.fan_category, vent_in.fan_model_name);
     let aero = vent::aero_curve_for(&fan_full);
     let lv = cool_res.air_volume.max(1.0);
-    let (eta_op, q_op, dp_sys, dp_pad_op, fans_final) = match &aero {
+    let (eta_op, q_op, dp_sys, dp_pad_op, fans_final, fans_base) = match &aero {
         Some(c) => {
             // 手动修改「−20Pa校核点通风量」= **定义新风机**：气动曲线形状
             // 沿用当前机型，按新 −20 Pa 基准线性缩放（效率特性 = 曲线形状
@@ -444,28 +444,23 @@ of {:.1} °C requires {:.0} kW of emission (= ({:.1}−({:.1})) × Σ(A·K) {:.0
             }
             let dp = dp_pad_op;
             let q_op = cq(dp) * hood_f;
-            let n = if q_op > 0.0 {
-                (lv / q_op).ceil() + vent_in.fans_spare
-            } else {
-                cool_res.fans_required
-            };
+            let base = if q_op > 0.0 { (lv / q_op).ceil() } else { 0.0 };
+            let n = base + vent_in.fans_spare + vent_in.gable_rows;
             let eta = if cq(0.0) > 0.0 { q_op / cq(0.0) } else { 1.0 };
-            (eta, q_op, dp, dp_pad_op, n)
+            (eta, q_op, dp, dp_pad_op, n, base)
         }
         None => {
             let dp = cool_res.pressure_drop_pa;
             let eff = vent_in.fan_unit_air_volume * vent_in.fan_efficiency * hood_f;
-            let n = if eff > 0.0 {
-                (lv / eff).ceil() + vent_in.fans_spare
-            } else {
-                cool_res.fans_required
-            };
+            let base = if eff > 0.0 { (lv / eff).ceil() } else { 0.0 };
+            let n = base + vent_in.fans_spare + vent_in.gable_rows;
             (
                 vent_in.fan_efficiency * hood_f,
                 vent_in.fan_unit_air_volume,
                 dp,
                 cool_res.pressure_drop_pa,
                 n,
+                base,
             )
         }
     };
@@ -486,6 +481,7 @@ of {:.1} °C requires {:.0} kW of emission (= ({:.1}−({:.1})) × Σ(A·K) {:.0
         windows_best_count: sizing.as_ref().map(|s| s.windows_best).unwrap_or(0.0),
         windows_total_count: sizing.as_ref().map(|s| s.windows_total).unwrap_or(0.0),
         fans_required: fans_final,
+        fans_base,
         fan_eta_operating: eta_op,
         fan_q_operating: q_op,
         dp_system_pa: dp_sys,

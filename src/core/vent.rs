@@ -83,14 +83,20 @@ pub fn fan_db() -> &'static [FanModel] {
 /// 与 UI 山墙立面布置一致的行×列估算（三角区按檐口矩形近似取整）：
 /// - 每行台数 = ⌊(舍宽 − 2×留边 + 间距) / (洞口 + 间距)⌋
 /// - 行数     = ⌊(檐口 + 间距) / (洞口 + 间距)⌋
+/// 山墙风机排数（每排备用一台的排数口径；与 gable_fan_capacity 同 pitch）。
+pub fn gable_rows(house: &crate::data::HouseInput) -> f64 {
+    const GAP: f64 = 0.3;
+    const PITCH: f64 = 1.7;
+    ((house.eave_height + GAP) / PITCH).floor().max(0.0)
+}
+
 pub fn gable_fan_capacity(house: &crate::data::HouseInput) -> f64 {
     const HOLE: f64 = 1.4;
     const GAP: f64 = 0.3;
     const EDGE: f64 = 0.5;
     let pitch = HOLE + GAP;
     let cols = ((house.width - 2.0 * EDGE + GAP) / pitch).floor().max(0.0);
-    let rows = ((house.eave_height + GAP) / pitch).floor().max(0.0);
-    cols * rows
+    cols * gable_rows(house)
 }
 
 /// 进风小窗型号（选型库）

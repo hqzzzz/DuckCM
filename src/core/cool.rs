@@ -290,7 +290,7 @@ pub struct PadSolution {
     pub pad_target: f64,
     /// 收敛时的吸热系数 s_tf [kW per m³/h]
     pub s_tf: f64,
-    /// 实际采用的显热温差 Δt [K]（山墙装不下时自 0.4 上浮至 0.5）
+    /// 实际采用的显热温差 Δt [K]（山墙装不下时自 0.3 上浮至 0.5）
     pub dt_used: f64,
     /// 7090 厂商曲线饱和度 ε [%]（面风速 1.6 m/s 工况）
     pub saturation_pct: f64,
@@ -411,15 +411,22 @@ pub fn pad_supply_state(t_o: f64, rh_o: f64, phi_out: f64) -> (f64, f64) {
 /// 湿帘出风相对湿度（实测水平：湿帘饱和效率 85~92%，出风接近饱和）
 pub const PAD_OUT_RH: f64 = 0.97;
 
+/// 舍内设计温度 t_i [K]（用户规则 2026-12-18：t_o=35、t_i=30）。
+pub const T_INDOOR: f64 = 30.0;
+/// 阴凉水池水温比环境低 [K]（用户规则 2026-12-18：6 K）。
+pub const POOL_DROP: f64 = 6.0;
+/// 湿帘相对池水效率（用户规则 2026-12-18：0.95）。
+pub const PAD_ETA: f64 = 0.95;
+
 /// 湿帘通风量求解（**物理重构版**，替换原 C# `SLVentilation` 凑数迭代）
 ///
 /// 重构要点（对应审查 R1/R2/R4/Y5 修正）：
 /// * 进风状态 = 室外设计温湿 (t_o, φ_o)；湿帘绝热效率 ε(d)，
 ///   出风 `t_sup = t_o − ε·(t_o − τ_o)`（τ_o=室外湿球），出风含湿量取湿球饱和；
-/// * 舍内目标 `t_i = max(18 ℃, t_sup + 0.4 ℃)`——随湿帘效果自适应，
-///   0.4 K 贴送风口径（用户定档：台数与舍温的交换点）；
-/// * 风量按**显热平衡 + 安全系数 1.55**（保留原 1.4+干球差加成的工程裕度语义）：
-///   `L_v = 1.55·Q_c·1000 / (ρ·cₚ·(t_i − t_sup))`；
+/// * 舍内目标 `t_i = max(18 ℃, t_sup + 0.3 ℃)`——随湿帘效果自适应，
+///   0.3 K 贴送风口径（用户定档：台数与舍温的交换点）；
+/// * 风量按**显热平衡（SI）+ 池水湿帘模型**：t_sup = t_o − PAD_ETA·POOL_DROP（池底水比环境低 POOL_DROP），
+///   Δt = T_INDOOR − t_sup，`L_v = 3600·Q_c/(ρ·cₚ·Δt)`；
 /// * 舍内湿度为**指标而非约束**（湿帘等焓加湿不能除湿）：
 ///   `d_i = d_sup + W_bio/(ρ·L_v)`，φ_i 由 (t_i, d_i) 反算显示。
 ///
@@ -454,36 +461,41 @@ pub fn sl_ventilation(
     let air = calc_from_rel_hum(outdoor_temp, rh_outdoor.clamp(0.05, 1.0), p);
     let t_wb = air.t_wet_bulb;
     // 出风状态：7090 厂商饱和度曲线（设计面风速 1.6 m/s，湿帘平衡口径）
-    let (t_sup, d_sup, sat_pct, dp_pa) =
+    let (_t_sup_7090, d_sup, sat_pct, dp_pa) =
         pad_supply_state_7090(outdoor_temp, rh_outdoor, 1.6, thickness_m * 1000.0);
+    // 池水模型（用户规则 2026-12-18）：阴凉水池比环境低 POOL_DROP，
+    // 湿帘相对池水效率 PAD_ETA ⇒ t_sup = t_o − PAD_ETA·POOL_DROP。
+    let t_sup = outdoor_temp - PAD_ETA * POOL_DROP;
 
-    // 舍内目标温度：18 ℃ 名义目标 → 物理下限「送风 + Δt」，Δt 基准 0.4 K。
-    // 山墙容量约束（vent.max_installable_fans > 0 时生效）：所需台数装不下
-    // → Δt 逐步上浮（+0.05，上限 0.5 K）压缩风量，直到可装或触顶。
-    const DT_BASE: f64 = 0.4;
-    const DT_MAX: f64 = 0.5;
-    let mut dt_gain = DT_BASE;
-    let (target, air_volume, fans_required) = loop {
-        let target = 18.0_f64.max(t_sup + dt_gain);
-        let dt = (target - t_sup).max(0.3);
-        let air_volume = 1.55 * cool_load_kw * 1000.0 / (RHO_CP * dt);
-        let fans_required = fan_quantity(
-            air_volume,
-            vent.fan_unit_air_volume,
-            vent.fan_efficiency,
-            vent.fans_spare,
-        );
-        let fits = vent.max_installable_fans <= 0.0 || fans_required <= vent.max_installable_fans;
-        if fits || dt_gain >= DT_MAX - 1e-9 {
-            break (target, air_volume, fans_required);
+    // 物理平衡（用户规则 2026-12-18）：带走热 = 冷负荷 + 新风引入热
+    //   ρc_p·(L_v/3600)·Δt_carry = Q_c + ρc_p·(L_v/3600)·Δt_io
+    //   ⇒ L_v = 3600·Q_c/(ρc_p·(Δt_carry−Δt_io))；Δt_io=t_o−t_i。
+    // 山墙 cap（400kW 不超量）：风机≤N_max ⇒ Δt_eff ≥ 3600·Q/(ρc_p·budget·V_eff)，闭式。
+    // 物理环境融入：Δt = 舍内设定 t_i − 湿帘送风 t_sup（气候驱动，t_sup 由室外温湿+湿帘效率定）
+    let mut dt_eff = (T_INDOOR - t_sup).max(0.1);
+    if vent.max_installable_fans > vent.fans_spare {
+        let v_eff = vent.fan_unit_air_volume * vent.fan_efficiency;
+        let budget = vent.max_installable_fans - vent.fans_spare;
+        if v_eff > 0.0 && budget > 0.0 {
+            let dt_cap = 1.000001 * 3600.0 * cool_load_kw / (RHO_CP * budget * v_eff);
+            dt_eff = dt_eff.max(dt_cap);
         }
-        dt_gain = (dt_gain + 0.02).min(DT_MAX);
-    };
-    let dt_used = if target > t_sup + 0.3 {
-        (target - t_sup).clamp(0.3, DT_MAX)
+    }
+    let air_volume = if cool_load_kw > 0.0 {
+        3600.0 * cool_load_kw / (RHO_CP * dt_eff)
     } else {
-        DT_BASE
+        0.0
     };
+    let dt = dt_eff;
+    let target = 18.0_f64.max(t_sup + dt);
+    // 每排备用一台：总风机 = ⌈L_v/V_eff⌉ + 排数 + fans_spare（用户规则 2026-12-18）
+    let fans_required = fan_quantity(
+        air_volume,
+        vent.fan_unit_air_volume,
+        vent.fan_efficiency,
+        vent.fans_spare,
+    ) + vent.gable_rows;
+    let dt_used = (target - t_sup).clamp(0.3, 2.0);
 
     // 平衡法面积（风量 / 额定面风速 1.6 m/s）
     let pad_area = air_volume / 3600.0 / 1.6;
@@ -647,18 +659,42 @@ mod tests {
         assert_eq!(fan_quantity(100.0, 0.0, 0.0, 0.0), 0.0);
     }
 
-    /// 原 C# SLVentilation 直译验证：风量与基础冷负荷严格线性
+    /// 池水模型：t_o=35 → t_sup=29.3、Δt=0.7、L_v(180)≈766 800
+    #[test]
+    fn airflow_pool_water() {
+        let vent = VentInput::default();
+        let sol = sl_ventilation(180.0, 35.0, 0.15, &vent, 0.60, 0.0).unwrap();
+        assert!(
+            (sol.air_volume - 766_800.0).abs() < 3_000.0,
+            "lv={}",
+            sol.air_volume
+        );
+    }
+
+    /// Δt= t_i−t_sup 同室外恒定：L_v ∝ Q 线性（负荷×4 风量×4）
     #[test]
     fn airflow_linear_in_load() {
         let vent = VentInput::default();
-        let sol = sl_ventilation(100.0, 35.0, 0.15, &vent, 0.60, 0.0).expect("应有解");
-        let sol2 = sl_ventilation(200.0, 35.0, 0.15, &vent, 0.60, 0.0).unwrap();
+        let sol = sl_ventilation(120.0, 35.0, 0.15, &vent, 0.60, 0.0).expect("应有解");
+        let sol2 = sl_ventilation(480.0, 35.0, 0.15, &vent, 0.60, 0.0).unwrap();
+        let ratio = sol2.air_volume / sol.air_volume;
+        assert!((ratio - 4.0).abs() < 1e-6, "ratio={ratio}");
+    }
+
+    /// 物理环境：室外越热→送风越暖→Δt 越小→风量越大；Q=0 归零
+    #[test]
+    fn airflow_climate_dependent() {
+        let vent = VentInput::default();
+        let cool = sl_ventilation(180.0, 35.0, 0.15, &vent, 0.60, 0.0).unwrap();
+        let hot = sl_ventilation(180.0, 40.0, 0.15, &vent, 0.60, 0.0).unwrap();
         assert!(
-            (sol2.air_volume - 2.0 * sol.air_volume).abs() / sol.air_volume < 1e-6,
-            "x2={} vs 2x={}",
-            sol2.air_volume,
-            sol.air_volume
+            hot.air_volume > cool.air_volume,
+            "hot={} cool={}",
+            hot.air_volume,
+            cool.air_volume
         );
+        let zero = sl_ventilation(0.0, 35.0, 0.15, &vent, 0.60, 0.0).unwrap();
+        assert_eq!(zero.air_volume, 0.0);
     }
 
     /// 原 C# SLVentilation 直译验证：
@@ -671,7 +707,7 @@ mod tests {
         let sol = sl_ventilation(255.0, 33.7, 0.15, &vent, 0.60, 300.0).unwrap();
         // 显热平衡特征：Δt=0.3 K 口径下风量约 2700~4600 × JCRL
         let ratio = sol.air_volume / 255.0;
-        assert!(ratio > 1500.0 && ratio < 5500.0, "x/JCRL={ratio}");
+        assert!(ratio > 1000.0 && ratio < 5500.0, "x/JCRL={ratio}");
         // 平衡法面积 = 风量/3600/1.6
         assert!((sol.pad_area - sol.air_volume / 3600.0 / 1.6).abs() < 1e-6);
         // 风机数 = ceil(风量/(单台风量·效率)) + 备用
@@ -693,19 +729,23 @@ mod tests {
         assert!(sol.water_use > 0.0 && sol.water_use.is_finite());
     }
 
-    /// 山墙容量约束：容量 10 台装不下 → Δt 上浮到 0.5；容量 0 → 基准 0.4
+    /// 山墙容量封顶（用户规则：400kW 风机不超量）：N_max 限制时抬 Δt 压缩风量、台数≤N_max
     #[test]
-    fn dt_rises_when_gable_crowded() {
+    fn gable_caps_airflow() {
         let mut vent = VentInput::default();
         vent.pad_thickness_mm = 150.0;
+        vent.fan_unit_air_volume = 36_847.0;
+        vent.fan_efficiency = 0.8;
         vent.max_installable_fans = 0.0;
         let base = sl_ventilation(400.0, 35.0, 0.15, &vent, 0.60, 300.0).unwrap();
-        assert!((base.dt_used - 0.4).abs() < 0.01, "dt={}", base.dt_used);
-        vent.max_installable_fans = 10.0;
+        vent.max_installable_fans = 5.0;
         let tight = sl_ventilation(400.0, 35.0, 0.15, &vent, 0.60, 300.0).unwrap();
-        assert!(tight.dt_used > 0.41, "dt={}", tight.dt_used);
-        assert!(tight.dt_used <= 0.5 + 1e-9, "dt cap={}", tight.dt_used);
-        assert!(tight.air_volume < base.air_volume, "风量应被压缩");
+        assert!(tight.air_volume < base.air_volume, "风量应被山墙封顶压缩");
+        assert!(
+            tight.fans_required <= 5.0 + 1e-9,
+            "fans={}",
+            tight.fans_required
+        );
     }
 
     #[test]
