@@ -1,5 +1,5 @@
-{
-  "version": "2.4.2",
-  "notes": "风机数量–冷负荷幂律 N=√(2.43·Q)（显热平衡+山墙约束推导，k=2.43 用户定值）；新增 fan_count_power_law 与测试。",
-  "file": "bin/DuckCM.exe"
+﻿{
+    "file":  "bin/DuckCM.exe",
+    "version":  "2.4.3",
+    "notes":  "池水湿帘Δt模型+每排备用+风机数拆分+3000ppm最低风量+呼吸量随体重"
 }
