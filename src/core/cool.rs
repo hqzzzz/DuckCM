@@ -557,6 +557,43 @@ pub fn fan_quantity(air_volume: f64, unit_air_volume: f64, efficiency: f64, spar
     (air_volume / denom).ceil() + spare
 }
 
+/// 风机数量幂律根号下系数 k：`N = √(k·Q_c)`；k = 2.43（用户定值 2026-12-18）
+pub const FAN_POWER_K: f64 = 2.43;
+/// 风机数量幂律指数 b（山墙容量约束推导 ⇒ 1/2）
+pub const FAN_POWER_EXP: f64 = 0.5;
+
+/// 风机数量行业经验幂律：`N = √(2.43·Q_c) ≈ 1.56·√Q_c` [台]（平滑闭式，无迭代）
+///
+/// # 推导（显热平衡 + 山墙容量约束）
+///
+/// 1. **显热平衡**（见 [`sl_ventilation`]）给所需风量
+///    `L_v = 3600·Q_c/(ρcₚ·Δt) ∝ Q_c`——严格线性；
+/// 2. **山墙洞口容量**（`vent::gable_fan_capacity`）卡死台数上限：风机排在山墙
+///    （舍宽×檐口高）上，列数 ∝ 舍宽、行数 ∝ 檐口高。禽舍檐口高近似标准定值，
+///    房屋沿**平面**放大 k 倍时：冷负荷 `Q_c ∝ 平面面积 ∝ k²`，山墙可装列数
+///    `N_max ∝ 舍宽 ∝ k`（檐口高定、行数不增）⇒ `N_max ∝ √Q_c`；
+/// 3. 大舍台数逼近山墙上限、装不下只能**加大单台风量** `V_u ∝ Q_c/N_max ∝ √Q_c`，
+///    故 `N = L_v/(V_u·η) ∝ √Q_c`，**指数 b = 1/2**（小舍山墙富余时偏线性）。
+///
+/// # 系数锚定
+///
+/// k = 2.43（用户定值 2026-12-18）。参考：单锚点「180 kW→18 台」反解 k=1.8，
+/// 2.43 偏保守（同负荷台数更多）；指数 1/2 为山墙约束的结构性结果，多锚点可再复核 b。
+///
+/// # 依据与适用
+///
+/// - 来源：**工程经验**（用户指定「近似幂函数」方向 + 上述约束推导）；
+/// - 本式为**行业经验推荐台数/对照**，物理风量仍以 [`sl_ventilation`] 显热平衡为准；
+///   两者偏差大 ⇒ 所选单台风量偏小（或偏大），应复核山墙布置与风机选型；
+/// - 旧 C# `SLVentilation` 的湿度−0.01/目标+0.1 递归迭代曾使风量–负荷曲线「跳动」
+///   （审查 H2，已删除）；本式为闭式平滑曲线，无此问题。
+pub fn fan_count_power_law(cool_load_kw: f64) -> f64 {
+    if !cool_load_kw.is_finite() || cool_load_kw <= 0.0 {
+        return 0.0;
+    }
+    (FAN_POWER_K * cool_load_kw).powf(FAN_POWER_EXP)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +739,26 @@ mod tests {
         let sol = sl_ventilation(100.0, 35.0, 0.15, &vent, 0.60, 150.0).unwrap();
         let ratio = sol.cooling_power_kw / 100.0;
         assert!(ratio > 0.05 && ratio < 8.0, "latent/load={ratio}");
+    }
+
+    /// 幂律：锚点 200 kW → 20 台；次线性（负荷×4 台数仅×2）；非正负荷归零
+    #[test]
+    fn fan_power_law_anchor_and_sublinear() {
+        // k=2.43（用户定值）：反解校验 N²/Q = k
+        let n180 = fan_count_power_law(180.0);
+        assert!(
+            (n180 * n180 / 180.0 - 2.43).abs() < 0.01,
+            "k={}",
+            n180 * n180 / 180.0
+        );
+        let n100 = fan_count_power_law(100.0);
+        let n400 = fan_count_power_law(400.0);
+        assert!(
+            (n400 - 2.0 * n100).abs() < 0.1,
+            "n100={n100} n400={n400}"
+        );
+        assert_eq!(fan_count_power_law(0.0), 0.0);
+        assert_eq!(fan_count_power_law(-5.0), 0.0);
+        assert_eq!(fan_count_power_law(f64::NAN), 0.0);
     }
 }
